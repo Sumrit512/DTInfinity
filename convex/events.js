@@ -31,11 +31,15 @@ export const syncOnChainEvents = mutation({
     
     // Fetch all existing events for this user and contract from Convex DB (Source of Truth)
     const allEventsInTable = await ctx.db.query("onChainEvents").collect();
-    const userEvents = allEventsInTable.filter(
-      doc => doc.user.toLowerCase() === userLower &&
-             doc.contractAddress &&
-             doc.contractAddress.toLowerCase() === contractLower
-    );
+    // Fetch only events belonging to this user and contract
+const userEvents = await ctx.db
+  .query("onChainEvents")
+  .withIndex("by_contract_address_user_time", (q) =>
+    q.eq("contractAddress", contractLower)
+     .eq("user", userLower)
+  )
+  .collect();
+    
     
     const existingKeys = new Set();
     
