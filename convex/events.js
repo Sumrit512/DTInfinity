@@ -312,11 +312,17 @@ export const correctPerfInstantAmount = mutation({
   },
   handler: async (ctx, args) => {
     const txHashLower = args.txHash.toLowerCase();
-    const allEvents = await ctx.db.query("onChainEvents").collect();
-    for (const doc of allEvents) {
-      if (doc.txHash && doc.txHash.toLowerCase() === txHashLower && doc.type === "perf_instant") {
-        await ctx.db.patch(doc._id, { amount: args.amount });
-      }
-    }
+    const matchingEvents = await ctx.db
+  .query("onChainEvents")
+  .withIndex("by_txHash", (q) =>
+    q.eq("txHash", txHashLower)
+  )
+  .collect();
+
+for (const doc of matchingEvents) {
+  if (doc.type === "perf_instant") {
+    await ctx.db.patch(doc._id, { amount: args.amount });
+  }
+}
   },
 });
