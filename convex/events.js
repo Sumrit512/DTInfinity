@@ -30,7 +30,7 @@ export const syncOnChainEvents = mutation({
     const userLower = args.user.toLowerCase();
     
     // Fetch all existing events for this user and contract from Convex DB (Source of Truth)
-    const allEventsInTable = await ctx.db.query("onChainEvents").collect();
+
     // Fetch only events belonging to this user and contract
 const userEvents = await ctx.db
   .query("onChainEvents")
