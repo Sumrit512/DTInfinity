@@ -152,8 +152,13 @@ export const getLedger = query({
     const addr = args.address.toLowerCase();
 
     // 1. Fetch on-chain events stored in DB for this user
-    const allEventsInTable = await ctx.db.query("onChainEvents").collect();
-    let dbEvents = allEventsInTable.filter(e => e.user && e.user.toLowerCase() === addr);
+    const dbEvents = await ctx.db
+  .query("onChainEvents")
+  .withIndex("by_contract_address_user_time", (q) =>
+    q.eq("contractAddress", contractLower)
+     .eq("user", addr)
+  )
+  .collect();
     if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
       const matchContract = dbEvents.filter(e => e.contractAddress && e.contractAddress.toLowerCase() === contractLower);
       if (matchContract.length > 0) {
@@ -172,8 +177,13 @@ export const getLedger = query({
     );
 
     // 2. Fetch deposits stored in DB
-    const allDepositsTable = await ctx.db.query("deposits").collect();
-    let dbDeposits = allDepositsTable.filter(d => d.user && d.user.toLowerCase() === addr);
+    const dbDeposits = await ctx.db
+  .query("deposits")
+  .withIndex("by_contract_address_user", (q) =>
+    q.eq("contractAddress", contractLower)
+     .eq("user", addr)
+  )
+  .collect();
     if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
       const matchDep = dbDeposits.filter(d => d.contractAddress && d.contractAddress.toLowerCase() === contractLower);
       if (matchDep.length > 0) {
@@ -182,8 +192,13 @@ export const getLedger = query({
     }
 
     // 3. Fetch withdrawals stored in DB
-    const allWithdrawalsTable = await ctx.db.query("withdrawals").collect();
-    let dbWithdrawals = allWithdrawalsTable.filter(w => w.user && w.user.toLowerCase() === addr);
+    const dbWithdrawals = await ctx.db
+  .query("withdrawals")
+  .withIndex("by_contract_address_user", (q) =>
+    q.eq("contractAddress", contractLower)
+     .eq("user", addr)
+  )
+  .collect();
     if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
       const matchWith = dbWithdrawals.filter(w => w.contractAddress && w.contractAddress.toLowerCase() === contractLower);
       if (matchWith.length > 0) {
