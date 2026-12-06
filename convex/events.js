@@ -38,7 +38,7 @@ const userEvents = await ctx.db
     q.eq("contractAddress", contractLower)
      .eq("user", userLower)
   )
-  .collect();
+  .take(500);
     
     
     const existingKeys = new Set();
@@ -158,7 +158,7 @@ export const getLedger = query({
     q.eq("contractAddress", contractLower)
      .eq("user", addr)
   )
-  .collect();
+  .take(500);
     if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
       const matchContract = dbEvents.filter(e => e.contractAddress && e.contractAddress.toLowerCase() === contractLower);
       if (matchContract.length > 0) {
@@ -183,7 +183,7 @@ export const getLedger = query({
     q.eq("contractAddress", contractLower)
      .eq("user", addr)
   )
-  .collect();
+  .take(500);
     if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
       const matchDep = dbDeposits.filter(d => d.contractAddress && d.contractAddress.toLowerCase() === contractLower);
       if (matchDep.length > 0) {
@@ -198,7 +198,7 @@ export const getLedger = query({
     q.eq("contractAddress", contractLower)
      .eq("user", addr)
   )
-  .collect();
+  .take(500);
     if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
       const matchWith = dbWithdrawals.filter(w => w.contractAddress && w.contractAddress.toLowerCase() === contractLower);
       if (matchWith.length > 0) {
@@ -293,7 +293,7 @@ export const patchEventAmount = mutation({
   .withIndex("by_txHash", (q) =>
     q.eq("txHash", txHashLower)
   )
-  .collect();
+  .take(500);
 
 let updatedCount = 0;
 
@@ -317,7 +317,7 @@ export const correctPerfInstantAmount = mutation({
   .withIndex("by_txHash", (q) =>
     q.eq("txHash", txHashLower)
   )
-  .collect();
+  .take(500);
 
 for (const doc of matchingEvents) {
   if (doc.type === "perf_instant") {
