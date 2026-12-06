@@ -83,7 +83,7 @@ const userEvents = await ctx.db
     const missingEvents = [];
     for (const event of args.events) {
       if (event.isSimulated) continue; // Skip simulated items in database persistence
-      
+    
       const txHashLower = event.txHash.toLowerCase();
       const fromUserLower = event.fromUser.toLowerCase();
       const key2 = `${txHashLower}|${event.type}|${fromUserLower}|${event.level}|${event.amount}|${event.timestamp}`;
@@ -288,14 +288,19 @@ export const patchEventAmount = mutation({
   },
   handler: async (ctx, args) => {
     const txHashLower = args.txHash.toLowerCase();
-    const all = await ctx.db.query("onChainEvents").collect();
-    let updatedCount = 0;
-    for (const doc of all) {
-      if (doc.txHash && doc.txHash.toLowerCase() === txHashLower) {
-        await ctx.db.patch(doc._id, { amount: args.amount });
-        updatedCount++;
-      }
-    }
+    const matchingEvents = await ctx.db
+  .query("onChainEvents")
+  .withIndex("by_txHash", (q) =>
+    q.eq("txHash", txHashLower)
+  )
+  .collect();
+
+let updatedCount = 0;
+
+for (const doc of matchingEvents) {
+  await ctx.db.patch(doc._id, { amount: args.amount });
+  updatedCount++;
+}
     return updatedCount;
   }
 });
