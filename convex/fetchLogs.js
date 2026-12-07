@@ -12,11 +12,14 @@ const TOPICS = {
   BoosterROIAccumulated:   "0xfab43346c131db806194631ab6869e03ac6353295532967db4e0f925c0ab55b6",
 };
 
-const BSC_RPCS = [
+const BSC_MAINNET_RPCS = [
   "https://bsc-dataseed.binance.org",
   "https://bsc-dataseed1.defibit.io",
   "https://bsc-dataseed1.ninicoin.io",
   "https://bsc-rpc.publicnode.com",
+];
+
+const BSC_TESTNET_RPCS = [
   "https://data-seed-prebsc-1-s1.bnbchain.org:8545",
   "https://data-seed-prebsc-2-s1.bnbchain.org:8545",
   "https://bsc-testnet-rpc.publicnode.com",
@@ -34,9 +37,9 @@ async function rpcRequest(rpcUrl, method, params) {
   return data.result;
 }
 
-async function rpcRequestWithFallback(method, params) {
+async function rpcRequestWithFallback(method, params, rpcs = BSC_MAINNET_RPCS) {
   let lastErr;
-  for (const rpc of BSC_RPCS) {
+  for (const rpc of rpcs) {
     try {
       return await rpcRequest(rpc, method, params);
     } catch (e) {
@@ -63,7 +66,7 @@ function decodeAddress(hex) {
   return "0x" + hex.slice(-40).toLowerCase();
 }
 
-async function getLogs(contractAddress, fromBlock, toBlock, userTopic) {
+async function getLogs(contractAddress, fromBlock, toBlock, userTopic, rpcs) {
   const combinedTopics = [
     TOPICS.LevelIncomePaid,
     TOPICS.LevelROIPaid,
@@ -88,7 +91,7 @@ async function getLogs(contractAddress, fromBlock, toBlock, userTopic) {
       topics: [combinedTopics, userTopic] // Strictly pull contract events for userTopic
     }];
     try {
-      const result = await rpcRequestWithFallback("eth_getLogs", params);
+      const result = await rpcRequestWithFallback("eth_getLogs", params, rpcs);
       if (Array.isArray(result)) logs.push(...result);
     } catch (err) {
       console.warn(`getLogs RPC chunk [${b}-${end}] error:`, err.message);
@@ -104,6 +107,7 @@ export const fetchAndSyncLogs = action({
     userAddress: v.string(),
     fromBlock: v.number(),
     toBlock: v.number(),
+    chainId: v.optional(v.number()),
     perfTiers: v.optional(v.array(v.object({
       instant: v.number(),
       daily: v.number(),
@@ -113,7 +117,8 @@ export const fetchAndSyncLogs = action({
     const contract = args.contractAddress.toLowerCase();
     const user = args.userAddress.toLowerCase();
     const userTopic = addrToTopic(user);
-    const { fromBlock, toBlock } = args;
+    const rpcs = args.chainId === 97 ? BSC_TESTNET_RPCS : BSC_MAINNET_RPCS;
+    let { fromBlock, toBlock } = args;
     const perfTiers = args.perfTiers || [
       { instant: 75, daily: 5 },
       { instant: 150, daily: 10 },
@@ -123,14 +128,19 @@ export const fetchAndSyncLogs = action({
       { instant: 7500, daily: 500 },
     ];
 
-    let startBlock = fromBlock;
-    if (startBlock <= 0 || (toBlock - startBlock) > 5000) {
-      startBlock = Math.max(0, toBlock - 5000);
-    }
-
     const events = [];
 
     try {
+      if (!toBlock || toBlock <= 0) {
+        const latestHex = await rpcRequestWithFallback("eth_blockNumber", [], rpcs);
+        toBlock = parseInt(latestHex, 16);
+      }
+
+      let startBlock = fromBlock;
+      if (startBlock <= 0 || (toBlock - startBlock) > 5000) {
+        startBlock = Math.max(0, toBlock - 5000);
+      }
+
       const combinedTopics = [
         TOPICS.LevelIncomePaid,
         TOPICS.LevelROIPaid,
@@ -140,7 +150,7 @@ export const fetchAndSyncLogs = action({
         TOPICS.BoosterROIAccumulated
       ];
 
-      const allLogs = await getLogs(contract, startBlock, toBlock, userTopic);
+      const allLogs = await getLogs(contract, startBlock, toBlock, userTopic, rpcs);
       
       for (const log of allLogs) {
         if (!log.topics || log.topics.length === 0) continue;
@@ -194,9 +204,12 @@ export const fetchAndSyncLogs = action({
             logIndex,
           });
         } else if (topic0 === TOPICS.PerformanceBonusClaimed) {
-          const tierIndex    = Number(decodeUint256(dataHex.slice(0, 64)));
-          const chooseInstant = Number(decodeUint256(dataHex.slice(64, 128))) !== 0;
-          const time         = Number(decodeUint256(dataHex.slice(128, 192)));
+          const tierIndex      = Number(decodeUint256(dataHex.slice(0, 64)));
+          const chooseInstant  = Number(decodeUint256(dataHex.slice(64, 128))) !== 0;
+          const time           = Number(decodeUint256(dataHex.slice(128, 192)));
+          const streamStartTime = dataHex.length >= 256 ? Number(decodeUint256(dataHex.slice(192, 256))) : undefined;
+          const streamEndTime   = dataHex.length >= 320 ? Number(decodeUint256(dataHex.slice(256, 320))) : undefined;
+          const dailyRate       = dataHex.length >= 384 ? Number(decodeUint256(dataHex.slice(320, 384))) : undefined;
           const tier = perfTiers[tierIndex] || { instant: 0, daily: 0 };
           events.push({
             type: chooseInstant ? "perf_instant" : "perf_claim",
@@ -211,6 +224,9 @@ export const fetchAndSyncLogs = action({
             isSimulated: false,
             tierIndex,
             logIndex,
+            streamStartTime: streamStartTime || undefined,
+            streamEndTime: streamEndTime || undefined,
+            dailyRate: dailyRate || undefined,
           });
         } else if (topic0 === TOPICS.PerformanceDailyPaid) {
           const amount = Number(decodeUint256(dataHex.slice(0, 64))) / 1e18;
@@ -268,13 +284,14 @@ export const fetchAndSyncLogs = action({
 
     console.log(`fetchAndSyncLogs: fetched ${events.length} events for ${user}`);
 
-    // Sync to the database (clears overlapping old blocks, inserts fresh)
-    await ctx.runMutation(api.events.syncOnChainEvents, {
-      contractAddress: contract,
-      user,
-      fromBlock,
-      events,
-    });
+    if (events.length > 0) {
+      await ctx.runMutation(api.events.syncOnChainEvents, {
+        contractAddress: contract,
+        user,
+        fromBlock,
+        events,
+      });
+    }
 
     return { count: events.length, success: true };
   },

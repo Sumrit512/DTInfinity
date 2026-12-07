@@ -139,7 +139,7 @@ export const listDirectReferrals = query({
       .withIndex("by_contract_address_sponsor", (q) =>
         q.eq("contractAddress", contractLower).eq("sponsor", addressLower)
       )
-      .collect();
+      .take(2000);
     return refs.map(r => r.referral);
   },
 });
@@ -153,11 +153,13 @@ export const getDownlineTree = query({
     const treeNodes = {};
     const queue = [rootAddress];
     const visited = new Set([rootAddress]);
+    const MAX_TREE_NODES = 1000;
     
     let depth = 0;
-    while (queue.length > 0 && depth < 20) {
+    while (queue.length > 0 && depth < 20 && Object.keys(treeNodes).length < MAX_TREE_NODES) {
       const currentLevelSize = queue.length;
       for (let i = 0; i < currentLevelSize; i++) {
+        if (Object.keys(treeNodes).length >= MAX_TREE_NODES) break;
         const curr = queue.shift();
         
         const user = await ctx.db
@@ -174,7 +176,7 @@ export const getDownlineTree = query({
           .withIndex("by_contract_address_sponsor", (q) =>
             q.eq("contractAddress", contractLower).eq("sponsor", curr)
           )
-          .collect();
+          .take(500);
         const children = refs.map(r => r.referral);
 
         const userDeps = await ctx.db
@@ -182,7 +184,7 @@ export const getDownlineTree = query({
           .withIndex("by_contract_address_user", (q) =>
             q.eq("contractAddress", contractLower).eq("user", curr)
           )
-          .collect();
+          .take(500);
         
         treeNodes[curr] = {
           address: user.address,
@@ -218,28 +220,28 @@ export const getDownlineTree = query({
 export const dumpAllEvents = query({
   args: {},
   handler: async (ctx) => {
-    return await ctx.db.query("onChainEvents").collect();
+    return await ctx.db.query("onChainEvents").order("desc").take(100);
   }
 });
 
 export const dumpAllUsers = query({
   args: {},
   handler: async (ctx) => {
-    return await ctx.db.query("users").collect();
+    return await ctx.db.query("users").order("desc").take(100);
   }
 });
 
 export const dumpAllDeposits = query({
   args: {},
   handler: async (ctx) => {
-    return await ctx.db.query("deposits").collect();
+    return await ctx.db.query("deposits").order("desc").take(100);
   }
 });
 
 export const dumpAllWithdrawals = query({
   args: {},
   handler: async (ctx) => {
-    return await ctx.db.query("withdrawals").collect();
+    return await ctx.db.query("withdrawals").order("desc").take(100);
   }
 });
 

@@ -152,7 +152,7 @@ export default function AchievementsView({
             <div style={{ padding: "14px 20px", borderRadius: "12px", background: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.25)" }}>
               <div style={{ fontSize: "11px", color: "#f59e0b", textTransform: "uppercase", fontWeight: "700", letterSpacing: "1px" }}>Milestones Completed</div>
               <div className="mono" style={{ fontSize: "22px", fontWeight: "800", color: "#f59e0b", marginTop: "2px" }}>
-                {completedTiersCount} / 5 <span style={{ fontSize: "13px", color: "var(--text-muted)" }}>Tiers</span>
+                {completedTiersCount} / {PERFORMANCE_TIERS.length} <span style={{ fontSize: "13px", color: "var(--text-muted)" }}>Tiers</span>
               </div>
             </div>
 

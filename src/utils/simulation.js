@@ -220,7 +220,7 @@ export function generateEventsList(
 
     if (isInstant) {
       // Option A: Generate EXACTLY ONE ledger entry at the record's start/activation timestamp.
-      const instantAmt = b.instantAmount || PERFORMANCE_TIERS[tierIdx]?.instant || 75;
+      const instantAmt = (b.fromRecords && Number(b.status || 0) === 1 && b.amountPaid !== undefined) ? Number(b.amountPaid) : (b.instantAmount || PERFORMANCE_TIERS[tierIdx]?.instant || 75);
       const isAuto = b.activationType === 4 || (Number(b.status || 0) === 0 && now >= startT + PERF_ONE_DAY_SECS);
       const eventTimestamp = isAuto
         ? (Number(b.activatedTimestamp || startT + PERF_ONE_DAY_SECS))
@@ -240,7 +240,7 @@ export function generateEventsList(
         recordId: recId,
         isSimulated: true
       });
-    } else {
+    } else if (!b.fromRecords || Number(b.status || 0) !== 0) {
       // Option B: Generate 30-day salary stream beginning at the record's start timestamp.
       const endT = b.endTime !== undefined ? Number(b.endTime) : startT + 30 * PERF_ONE_DAY_SECS;
       const lastClaimT = b.lastClaimTime !== undefined ? Number(b.lastClaimTime) : startT;
@@ -285,8 +285,8 @@ export function generateEventsList(
           lastClaimTime: lastClaimT,
           endTime: endT,
           nextTick: startT + PERF_ONE_DAY_SECS,
-          accumulatedDays: Number(b.daysPaid || 0),
-          accumulatedAmount: Number(b.amountPaid || 0)
+          accumulatedDays: 0,
+          accumulatedAmount: 0
         });
       }
     }
@@ -342,7 +342,7 @@ export function generateEventsList(
   const uniqueRealEvents = [];
   const seenTx = new Set();
   rawRealEvents.forEach(e => {
-    const key = `${e.txHash}_${e.type}`;
+    const key = (e.logIndex !== undefined && e.logIndex !== null) ? `${e.txHash}_${e.logIndex}` : `${e.txHash}_${e.type}_${e.timestamp}_${e.amount}`;
     if (!seenTx.has(key)) {
       seenTx.add(key);
       uniqueRealEvents.push(e);
@@ -658,7 +658,7 @@ export function generateEventsList(
         ? Number(orig.packageEndIncome)
         : (currentDeposit * 2.2);
 
-      const isActiveOnChain = (orig && orig.active !== undefined) ? Boolean(orig.active) : true;
+      const isActiveOnChain = true;
 
       activeDepositsList.push({
         index: activeDepositsList.length,

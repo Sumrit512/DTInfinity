@@ -1,106 +1,115 @@
 import { mutation, query } from "./_generated/server";
+import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
+
+function isValidRealEventDoc(doc) {
+  return (
+    !doc.isSimulated &&
+    Boolean(doc.blockNumber) &&
+    doc.blockNumber > 0 &&
+    Boolean(doc.txHash) &&
+    doc.txHash.length === 66 &&
+    !doc.txHash.includes("_")
+  );
+}
+
+function getEventDedupKeys(event) {
+  const txHashLower = (event.txHash || "").toLowerCase();
+  const fromUserLower = (event.fromUser || "").toLowerCase();
+  const key2 = `${txHashLower}|${event.type}|${fromUserLower}|${event.level}|${event.amount}|${event.timestamp}`;
+  const key1 =
+    event.logIndex !== undefined && event.logIndex !== null
+      ? `${txHashLower}|${event.logIndex}`
+      : null;
+  return { txHashLower, fromUserLower, key1, key2 };
+}
 
 export const syncOnChainEvents = mutation({
   args: {
     contractAddress: v.string(),
     user: v.string(),
     fromBlock: v.optional(v.number()),
-    events: v.array(v.object({
-      type: v.string(),
-      typeName: v.string(),
-      fromUser: v.string(),
-      amount: v.number(),
-      level: v.string(),
-      timestamp: v.number(),
-      status: v.string(),
-      txHash: v.string(),
-      blockNumber: v.number(),
-      isSimulated: v.boolean(),
-      tierIndex: v.optional(v.number()),
-      logIndex: v.optional(v.number()),
-      user: v.optional(v.string()),
-      dailyRate: v.optional(v.union(v.number(), v.string())),
-      streamStartTime: v.optional(v.number()),
-      streamEndTime: v.optional(v.number()),
-    })),
+    events: v.array(
+      v.object({
+        type: v.string(),
+        typeName: v.string(),
+        fromUser: v.string(),
+        amount: v.number(),
+        level: v.string(),
+        timestamp: v.number(),
+        status: v.string(),
+        txHash: v.string(),
+        blockNumber: v.number(),
+        isSimulated: v.boolean(),
+        tierIndex: v.optional(v.number()),
+        logIndex: v.optional(v.number()),
+        user: v.optional(v.string()),
+        dailyRate: v.optional(v.union(v.number(), v.string())),
+        streamStartTime: v.optional(v.number()),
+        streamEndTime: v.optional(v.number()),
+      })
+    ),
   },
   handler: async (ctx, args) => {
     const contractLower = args.contractAddress.toLowerCase();
     const userLower = args.user.toLowerCase();
-    
-    // Fetch all existing events for this user and contract from Convex DB (Source of Truth)
 
-    // Fetch only events belonging to this user and contract
-const userEvents = await ctx.db
-  .query("onChainEvents")
-  .withIndex("by_contract_address_user_time", (q) =>
-    q.eq("contractAddress", contractLower)
-     .eq("user", userLower)
-  )
-  .take(500);
-    
-    
+    // Only persist valid, non-simulated on-chain events
+    const validIncoming = args.events.filter(isValidRealEventDoc);
+    if (validIncoming.length === 0) {
+      return { inserted: 0, deduplicated: 0 };
+    }
+
+    // Deduplicate against existing DB records using targeted by_txHash lookups
+    // (O(incoming txHashes) reads instead of scanning or truncating full user history)
+    const uniqueTxHashes = Array.from(
+      new Set(validIncoming.map((e) => e.txHash.toLowerCase()))
+    );
+
     const existingKeys = new Set();
-    
-    for (const doc of userEvents) {
-      const isSimulatedOrGenerated = doc.isSimulated || 
-        !doc.blockNumber ||
-        doc.blockNumber === 0 || 
-        !doc.txHash ||
-        doc.txHash.length !== 66 ||
-        doc.txHash.includes("_");
-        
-      if (isSimulatedOrGenerated) {
-        // Clean up temporary UI/simulated state items to keep stored state clean
-        await ctx.db.delete(doc._id);
-      } else {
-        const txHashLower = doc.txHash.toLowerCase();
-        const fromUserLower = doc.fromUser.toLowerCase();
-        const key2 = `${txHashLower}|${doc.type}|${fromUserLower}|${doc.level}|${doc.amount}|${doc.timestamp}`;
-        
-        let isDuplicate = existingKeys.has(key2);
-        if (doc.logIndex !== undefined && doc.logIndex !== null) {
-          const key1 = `${txHashLower}|${doc.logIndex}`;
-          if (existingKeys.has(key1)) {
-            isDuplicate = true;
-          }
-        }
-        
-        if (isDuplicate) {
-          // Clean up existing duplicates in the database automatically
+    let deduplicated = 0;
+
+    for (const txHashLower of uniqueTxHashes) {
+      const existingForTx = await ctx.db
+        .query("onChainEvents")
+        .withIndex("by_txHash", (q) => q.eq("txHash", txHashLower))
+        .take(500);
+
+      for (const doc of existingForTx) {
+        const docUserLower = (doc.user || "").toLowerCase();
+        const docContractLower = (doc.contractAddress || "").toLowerCase();
+        if (docUserLower !== userLower) continue;
+        if (docContractLower && docContractLower !== contractLower) continue;
+
+        if (!isValidRealEventDoc(doc)) {
           await ctx.db.delete(doc._id);
+          deduplicated++;
+          continue;
+        }
+
+        const { key1, key2 } = getEventDedupKeys(doc);
+        const alreadySeen =
+          existingKeys.has(key2) || (key1 !== null && existingKeys.has(key1));
+
+        if (alreadySeen) {
+          await ctx.db.delete(doc._id);
+          deduplicated++;
         } else {
           existingKeys.add(key2);
-          if (doc.logIndex !== undefined && doc.logIndex !== null) {
-            existingKeys.add(`${txHashLower}|${doc.logIndex}`);
-          }
+          if (key1 !== null) existingKeys.add(key1);
         }
       }
     }
 
-    // Filter incoming blockchain events to isolate only missing data not yet in Convex
     const missingEvents = [];
-    for (const event of args.events) {
-      if (event.isSimulated) continue; // Skip simulated items in database persistence
-    
-      const txHashLower = event.txHash.toLowerCase();
-      const fromUserLower = event.fromUser.toLowerCase();
-      const key2 = `${txHashLower}|${event.type}|${fromUserLower}|${event.level}|${event.amount}|${event.timestamp}`;
-      
-      let isDuplicate = existingKeys.has(key2);
-      if (event.logIndex !== undefined && event.logIndex !== null) {
-        const key1 = `${txHashLower}|${event.logIndex}`;
-        if (existingKeys.has(key1)) {
-          isDuplicate = true;
-        }
-      }
+    for (const event of validIncoming) {
+      const { txHashLower, fromUserLower, key1, key2 } = getEventDedupKeys(event);
+      const isDuplicate =
+        existingKeys.has(key2) || (key1 !== null && existingKeys.has(key1));
 
       if (!isDuplicate) {
         existingKeys.add(key2);
-        if (event.logIndex !== undefined && event.logIndex !== null) {
-          existingKeys.add(`${txHashLower}|${event.logIndex}`);
-        }
+        if (key1 !== null) existingKeys.add(key1);
         missingEvents.push({
           ...event,
           contractAddress: contractLower,
@@ -111,21 +120,17 @@ const userEvents = await ctx.db
       }
     }
 
-    // Sort missing events in strict ascending chronological order before inserting into database
     missingEvents.sort((a, b) => {
-      if (a.timestamp !== b.timestamp) {
-        return a.timestamp - b.timestamp;
-      }
-      if (a.blockNumber !== b.blockNumber) {
-        return a.blockNumber - b.blockNumber;
-      }
+      if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+      if (a.blockNumber !== b.blockNumber) return a.blockNumber - b.blockNumber;
       return (a.logIndex || 0) - (b.logIndex || 0);
     });
 
-    // Append missing chronological events to Convex DB
     for (const event of missingEvents) {
       await ctx.db.insert("onChainEvents", event);
     }
+
+    return { inserted: missingEvents.length, deduplicated };
   },
 });
 
@@ -139,74 +144,50 @@ export const getLedger = query({
     levelROIEarned: v.optional(v.number()),
     performanceBonusEarned: v.optional(v.number()),
     totalWithdrawn: v.optional(v.number()),
-    activeBonuses: v.optional(v.array(v.object({
-      tierIndex: v.number(),
-      dailyRate: v.number(),
-      startTime: v.number(),
-      endTime: v.number(),
-      lastClaimTime: v.optional(v.number()),
-    }))),
+    activeBonuses: v.optional(
+      v.array(
+        v.object({
+          tierIndex: v.number(),
+          dailyRate: v.number(),
+          startTime: v.number(),
+          endTime: v.number(),
+          lastClaimTime: v.optional(v.number()),
+        })
+      )
+    ),
   },
   handler: async (ctx, args) => {
     const contractLower = args.contractAddress.toLowerCase();
     const addr = args.address.toLowerCase();
 
-    // 1. Fetch on-chain events stored in DB for this user
+    // 1. Fetch newest on-chain events stored in DB for this user & contract (bounded safely below 32k)
     const dbEvents = await ctx.db
-  .query("onChainEvents")
-  .withIndex("by_contract_address_user_time", (q) =>
-    q.eq("contractAddress", contractLower)
-     .eq("user", addr)
-  )
-  .take(500);
-    if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
-      const matchContract = dbEvents.filter(e => e.contractAddress && e.contractAddress.toLowerCase() === contractLower);
-      if (matchContract.length > 0) {
-        dbEvents = matchContract;
-      }
-    }
+      .query("onChainEvents")
+      .withIndex("by_contract_address_user_time", (q) =>
+        q.eq("contractAddress", contractLower).eq("user", addr)
+      )
+      .order("desc")
+      .take(3000);
 
-    // Filter out synthetic candidate or legacy simulated events
-    const realDbEvents = dbEvents.filter(e =>
-      !e.isSimulated &&
-      e.blockNumber &&
-      e.blockNumber > 0 &&
-      e.txHash &&
-      e.txHash.length === 66 &&
-      !e.txHash.includes("_")
-    );
+    const realDbEvents = dbEvents.filter(isValidRealEventDoc);
 
-    // 2. Fetch deposits stored in DB
+    // 2. Fetch deposits stored in DB for this user & contract
     const dbDeposits = await ctx.db
-  .query("deposits")
-  .withIndex("by_contract_address_user", (q) =>
-    q.eq("contractAddress", contractLower)
-     .eq("user", addr)
-  )
-  .take(500);
-    if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
-      const matchDep = dbDeposits.filter(d => d.contractAddress && d.contractAddress.toLowerCase() === contractLower);
-      if (matchDep.length > 0) {
-        dbDeposits = matchDep;
-      }
-    }
+      .query("deposits")
+      .withIndex("by_contract_address_user", (q) =>
+        q.eq("contractAddress", contractLower).eq("user", addr)
+      )
+      .take(1000);
 
-    // 3. Fetch withdrawals stored in DB
+    // 3. Fetch withdrawals stored in DB for this user & contract
     const dbWithdrawals = await ctx.db
-  .query("withdrawals")
-  .withIndex("by_contract_address_user", (q) =>
-    q.eq("contractAddress", contractLower)
-     .eq("user", addr)
-  )
-  .take(500);
-    if (contractLower && contractLower !== "0x0000000000000000000000000000000000000000") {
-      const matchWith = dbWithdrawals.filter(w => w.contractAddress && w.contractAddress.toLowerCase() === contractLower);
-      if (matchWith.length > 0) {
-        dbWithdrawals = matchWith;
-      }
-    }
+      .query("withdrawals")
+      .withIndex("by_contract_address_user", (q) =>
+        q.eq("contractAddress", contractLower).eq("user", addr)
+      )
+      .take(1000);
 
-    const formattedEvents = realDbEvents.map(e => ({
+    const formattedEvents = realDbEvents.map((e) => ({
       type: e.type,
       typeName: e.typeName,
       fromUser: e.fromUser,
@@ -221,7 +202,7 @@ export const getLedger = query({
       logIndex: e.logIndex,
     }));
 
-    const formattedDeposits = dbDeposits.map(d => ({
+    const formattedDeposits = dbDeposits.map((d) => ({
       type: "deposit",
       typeName: "Deposit",
       fromUser: d.user,
@@ -234,7 +215,7 @@ export const getLedger = query({
       isSimulated: false,
     }));
 
-    const formattedWithdrawals = dbWithdrawals.map(w => ({
+    const formattedWithdrawals = dbWithdrawals.map((w) => ({
       type: "withdraw",
       typeName: "Withdrawal",
       fromUser: w.user,
@@ -247,15 +228,18 @@ export const getLedger = query({
       isSimulated: false,
     }));
 
-    const combined = [...formattedEvents, ...formattedDeposits, ...formattedWithdrawals];
+    const combined = [
+      ...formattedEvents,
+      ...formattedDeposits,
+      ...formattedWithdrawals,
+    ];
 
-    // Deduplicate: use logIndex for real on-chain events, composite key for simulated/deposits/withdrawals
+    // Deduplicate: use logIndex for real on-chain events, composite key for deposits/withdrawals
     const seenKeys = new Set();
     const uniqueList = [];
     for (const item of combined) {
       let key;
       if (item.logIndex !== undefined && item.logIndex !== null) {
-        // Real on-chain events: txHash + logIndex is globally unique
         key = `${item.txHash.toLowerCase()}|${item.logIndex}`;
       } else if (item.txHash) {
         key = `${item.txHash.toLowerCase()}|${item.type}|${(item.fromUser || "").toLowerCase()}|${item.level}|${item.amount}`;
@@ -268,8 +252,17 @@ export const getLedger = query({
       }
     }
 
-    // Sort by timestamp descending (latest first) with event type priority for equal timestamps
-    const priorityMap = { perf_daily: 4, perf_instant: 4, perf_claim: 4, roi: 3, booster_roi: 3, level_income: 2, level_roi: 2, withdraw: 1, deposit: 0 };
+    const priorityMap = {
+      perf_daily: 4,
+      perf_instant: 4,
+      perf_claim: 4,
+      roi: 3,
+      booster_roi: 3,
+      level_income: 2,
+      level_roi: 2,
+      withdraw: 1,
+      deposit: 0,
+    };
     uniqueList.sort((a, b) => {
       if (a.timestamp !== b.timestamp) return b.timestamp - a.timestamp;
       const prioA = priorityMap[a.type] !== undefined ? priorityMap[a.type] : 2;
@@ -278,31 +271,99 @@ export const getLedger = query({
     });
 
     return uniqueList;
-  }
+  },
+});
+
+// Cursor-paginated query for users whose onChainEvents exceed the single-query bound
+export const getUserEventsPage = query({
+  args: {
+    contractAddress: v.string(),
+    address: v.string(),
+    paginationOpts: paginationOptsValidator,
+  },
+  handler: async (ctx, args) => {
+    const contractLower = args.contractAddress.toLowerCase();
+    const addr = args.address.toLowerCase();
+    const page = await ctx.db
+      .query("onChainEvents")
+      .withIndex("by_contract_address_user_time", (q) =>
+        q.eq("contractAddress", contractLower).eq("user", addr)
+      )
+      .order("desc")
+      .paginate(args.paginationOpts);
+
+    return {
+      ...page,
+      page: page.page.filter(isValidRealEventDoc).map((e) => ({
+        type: e.type,
+        typeName: e.typeName,
+        fromUser: e.fromUser,
+        amount: e.amount,
+        level: e.level,
+        timestamp: e.timestamp,
+        status: e.status,
+        txHash: e.txHash,
+        blockNumber: e.blockNumber,
+        isSimulated: false,
+        tierIndex: e.tierIndex,
+        logIndex: e.logIndex,
+      })),
+    };
+  },
+});
+
+// Indexed performance-bonus sum helper for syncMissedTx action
+export const getUserPerfEarnedSum = query({
+  args: {
+    contractAddress: v.string(),
+    user: v.string(),
+    excludeTxHash: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const contractLower = args.contractAddress.toLowerCase();
+    const userLower = args.user.toLowerCase();
+    const excludeLower = args.excludeTxHash ? args.excludeTxHash.toLowerCase() : "";
+
+    const events = await ctx.db
+      .query("onChainEvents")
+      .withIndex("by_contract_address_user_time", (q) =>
+        q.eq("contractAddress", contractLower).eq("user", userLower)
+      )
+      .order("desc")
+      .take(2000);
+
+    return events
+      .filter(
+        (e) =>
+          isValidRealEventDoc(e) &&
+          (e.type === "perf_instant" ||
+            e.type === "perf_claim" ||
+            e.type === "perf_daily") &&
+          (!excludeLower || e.txHash.toLowerCase() !== excludeLower)
+      )
+      .reduce((sum, e) => sum + (e.amount || 0), 0);
+  },
 });
 
 export const patchEventAmount = mutation({
   args: {
     txHash: v.string(),
-    amount: v.number()
+    amount: v.number(),
   },
   handler: async (ctx, args) => {
     const txHashLower = args.txHash.toLowerCase();
     const matchingEvents = await ctx.db
-  .query("onChainEvents")
-  .withIndex("by_txHash", (q) =>
-    q.eq("txHash", txHashLower)
-  )
-  .take(500);
+      .query("onChainEvents")
+      .withIndex("by_txHash", (q) => q.eq("txHash", txHashLower))
+      .take(500);
 
-let updatedCount = 0;
-
-for (const doc of matchingEvents) {
-  await ctx.db.patch(doc._id, { amount: args.amount });
-  updatedCount++;
-}
+    let updatedCount = 0;
+    for (const doc of matchingEvents) {
+      await ctx.db.patch(doc._id, { amount: args.amount });
+      updatedCount++;
+    }
     return updatedCount;
-  }
+  },
 });
 
 export const correctPerfInstantAmount = mutation({
@@ -313,16 +374,14 @@ export const correctPerfInstantAmount = mutation({
   handler: async (ctx, args) => {
     const txHashLower = args.txHash.toLowerCase();
     const matchingEvents = await ctx.db
-  .query("onChainEvents")
-  .withIndex("by_txHash", (q) =>
-    q.eq("txHash", txHashLower)
-  )
-  .take(500);
+      .query("onChainEvents")
+      .withIndex("by_txHash", (q) => q.eq("txHash", txHashLower))
+      .take(500);
 
-for (const doc of matchingEvents) {
-  if (doc.type === "perf_instant") {
-    await ctx.db.patch(doc._id, { amount: args.amount });
-  }
-}
+    for (const doc of matchingEvents) {
+      if (doc.type === "perf_instant") {
+        await ctx.db.patch(doc._id, { amount: args.amount });
+      }
+    }
   },
 });

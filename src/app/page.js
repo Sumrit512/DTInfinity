@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { ethers } from "ethers";
-import { useQuery, useMutation, useAction } from "convex/react";
+import { useQuery, useMutation, useAction, useConvex } from "convex/react";
 import { api } from "../../convex/_generated/api.js";
 
 // Constants & ABIs
@@ -135,7 +135,11 @@ export default function Dashboard() {
   const [directsList, setDirectsList] = useState([]);
   const [pendingQualifications, setPendingQualifications] = useState([]);
   const [activeBonuses, setActiveBonuses] = useState([]);
+  const [onChainDeposits, setOnChainDeposits] = useState([]);
+  const [onChainWithdrawals, setOnChainWithdrawals] = useState([]);
+  const [extraPagedEvents, setExtraPagedEvents] = useState([]);
   const [origin, setOrigin] = useState("");
+  const lastLogSyncRef = useRef({ key: "", ts: 0 });
 
   // Advanced Transaction Filters
   const [filterType, setFilterType] = useState("all");
@@ -161,10 +165,10 @@ export default function Dashboard() {
   const syncWithdrawalsMutation = useMutation(api.transactions.syncWithdrawals);
   const syncOnChainEventsMutation = useMutation(api.events.syncOnChainEvents);
   const syncMissedTxAction = useAction(api.transactions.syncMissedTx);
+  const fetchAndSyncLogsAction = useAction(api.fetchLogs.fetchAndSyncLogs);
+  const convex = useConvex();
 
-  const targetAddressForLedger = (searchFromUser && searchFromUser.trim().length >= 10)
-    ? searchFromUser.trim().toLowerCase()
-    : walletAddress;
+  const targetAddressForLedger = walletAddress;
 
   const dbLedger = useQuery(api.events.getLedger, targetAddressForLedger ? {
     contractAddress: dtInfinityAddress,
@@ -183,6 +187,43 @@ export default function Dashboard() {
       lastClaimTime: b.lastClaimTime,
     })),
   } : "skip");
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadOverflowPages() {
+      if (!walletAddress || !dbLedger || !Array.isArray(dbLedger)) {
+        setExtraPagedEvents([]);
+        return;
+      }
+      const eventCount = dbLedger.filter(e => e.type !== "deposit" && e.type !== "withdraw").length;
+      if (eventCount < 2900) {
+        setExtraPagedEvents([]);
+        return;
+      }
+      try {
+        const collected = [];
+        let cursor = null;
+        let isDone = false;
+        let pages = 0;
+        while (!isDone && !cancelled && pages < 20) {
+          const res = await convex.query(api.events.getUserEventsPage, {
+            contractAddress: dtInfinityAddress,
+            address: walletAddress,
+            paginationOpts: { numItems: 1000, cursor }
+          });
+          if (res?.page?.length) collected.push(...res.page);
+          isDone = Boolean(res?.isDone);
+          cursor = res?.continueCursor || null;
+          pages++;
+        }
+        if (!cancelled) setExtraPagedEvents(collected);
+      } catch (err) {
+        console.warn("Could not load paginated overflow events:", err);
+      }
+    }
+    loadOverflowPages();
+    return () => { cancelled = true; };
+  }, [walletAddress, dtInfinityAddress, dbLedger, convex]);
 
   const dbTreeNodes = useQuery(api.users.getDownlineTree, walletAddress ? {
     contractAddress: dtInfinityAddress,
@@ -302,8 +343,11 @@ export default function Dashboard() {
         });
       }
 
-      const realEventsOnly = (events || []).filter(e => !e.isSimulated);
-      await syncOnChainEventsMutation({
+      const realEventsOnly = (events || []).filter(
+        e => !e.isSimulated && e.blockNumber > 0 && e.txHash && e.txHash.length === 66 && !e.txHash.includes("_")
+      );
+      if (realEventsOnly.length > 0) {
+        await syncOnChainEventsMutation({
         contractAddress: dtInfinityAddress,
         user: addr,
         events: realEventsOnly.map((e, idx) => ({
@@ -320,7 +364,8 @@ export default function Dashboard() {
           tierIndex: e.tierIndex,
           logIndex: e.logIndex,
         })),
-      });
+        });
+      }
     } catch (err) {
       console.error("Convex synchronization failed", err);
     }
@@ -396,6 +441,9 @@ export default function Dashboard() {
     setWalletConnected(false);
     setWalletAddress("");
     setIsRegistered(false);
+    setOnChainDeposits([]);
+    setOnChainWithdrawals([]);
+    setExtraPagedEvents([]);
   }
 
   async function connectWallet() {
@@ -590,7 +638,7 @@ export default function Dashboard() {
       }
 
       // Direct fallback scanner for pendingTiers and qualificationMonth (handles expired claim windows)
-      for (let idx = 0; idx < 5; idx++) {
+      for (let idx = 0; idx < 6; idx++) {
         try {
           const isPending = await dtContract.pendingTiers(addr, idx);
           const isCapped = await dtContract.pendingTierCappedAtStart(addr, idx);
@@ -788,17 +836,21 @@ export default function Dashboard() {
             amount: parseFloat(ethers.formatUnits(d.amount || 0n, 18)),
             level: "-",
             timestamp: Number(d.time || d.timestamp || 0n),
+            packageStartIncome: parseFloat(ethers.formatUnits(d.packageStartIncome || 0n, 18)),
+            packageEndIncome: parseFloat(ethers.formatUnits(d.packageEndIncome || 0n, 18)),
+            active: Boolean(d.active),
             status: "Completed",
             txHash: `0x_dep_${addr.toLowerCase()}_${i}_${Number(d.time || d.timestamp || 0n)}`,
             blockNumber: 0
           })).filter(d => d.amount >= 0.01 && d.timestamp >= 1704067200);
 
           try {
-            const depositLogs = await dtContract.queryFilter(dtContract.filters.DepositMade(addr));
+            const latestBlk = await provider.getBlockNumber();
+            const depositLogs = await dtContract.queryFilter(dtContract.filters.Deposited(addr), Math.max(0, latestBlk - 4500), latestBlk);
             depositLogs.forEach((log) => {
               const parsed = dtContract.interface.parseLog(log);
               const amt = parseFloat(ethers.formatUnits(parsed.args.amount || 0n, 18));
-              const time = Number(parsed.args.timestamp || 0n);
+              const time = Number(parsed.args.time || parsed.args.timestamp || 0n);
               if (amt >= 0.01 && time >= 1704067200) {
                 const exists = rawDeposits.some(d => Math.abs(d.timestamp - time) < 60 && Math.abs(d.amount - amt) < 0.01);
                 if (!exists) {
@@ -825,6 +877,7 @@ export default function Dashboard() {
           }
           deposits = rawDeposits;
 
+          setOnChainDeposits(rawDeposits);
           userWithdrawals = await dtContract.getUserWithdrawals(addr);
           withdrawals = userWithdrawals.map((w, i) => ({
             type: "withdraw",
@@ -834,9 +887,10 @@ export default function Dashboard() {
             level: "-",
             timestamp: Number(w.time || 0n),
             status: "Completed",
-            txHash: `0x_with_${addr}_${i}`,
+            txHash: `0x_with_${addr.toLowerCase()}_${i}_${Number(w.time || 0n)}`,
             blockNumber: 0
           }));
+          setOnChainWithdrawals(withdrawals);
         } catch (e) {
           console.warn("Could not read user deposits/withdrawals arrays", e);
         }
@@ -873,7 +927,7 @@ export default function Dashboard() {
               const tIdx = Math.min(5, Math.max(0, Number(r.tierIndex || 0)));
               const tierDef = PERFORMANCE_TIERS[tIdx] || { daily: 5.0, instant: 75.0 };
               const dailyRateVal = rawDaily >= 0.1 ? rawDaily : tierDef.daily;
-              const cleanStartT = startT > 1704067200 ? startT : Number(r.lastClaimTimestamp || 0n);
+              const cleanStartT = startT > 1704067200 ? startT : Number(r.activatedTimestamp || r.qualificationTimestamp || 0n);
 
               // Sanitize BigInt record IDs if > 10,000 to prevent JS floating point precision loss
               const cleanRecId = (r.recordId && r.recordId <= 10000n) ? Number(r.recordId) : (i + 1);
@@ -884,9 +938,14 @@ export default function Dashboard() {
                 tierIndex: tIdx,
                 dailyRate: dailyRateVal,
                 instantAmount: parseFloat(ethers.formatUnits(r.instantAmount || 0n, 18)) || tierDef.instant,
+                amountPaid: parseFloat(ethers.formatUnits(r.amountPaid || 0n, 18)),
+                daysPaid: Number(r.daysPaid || 0),
+                completed: Boolean(r.completed),
+                activatedTimestamp: Number(r.activatedTimestamp || 0n),
+                qualificationTimestamp: Number(r.qualificationTimestamp || 0n),
                 status: Number(r.status || 0),
                 activationType: Number(r.activationType || 0),
-                startTime: cleanStartT > 0 ? cleanStartT : Math.floor(Date.now() / 1000),
+                startTime: cleanStartT,
                 endTime: endT > 0 ? endT : (cleanStartT + scheduledInts * intervalSecs),
                 lastClaimTime: cleanStartT,
                 fromRecords: true,
@@ -977,13 +1036,26 @@ export default function Dashboard() {
             directs,
             userDeposits,
             userWithdrawals,
-            simResult?.ledger || [],
+            [],
             sessionTxDetails,
             incomeInfo,
             bonusesMapped
           );
         } catch (convexErr) {
           console.warn("Failed to sync state to Convex in loadBlockchainData:", convexErr);
+        }
+
+        const syncKey = `${dtInfinityAddress.toLowerCase()}_${addr.toLowerCase()}`;
+        const nowMs = Date.now();
+        if (sessionTxDetails || lastLogSyncRef.current.key !== syncKey || nowMs - lastLogSyncRef.current.ts > 60000) {
+          lastLogSyncRef.current = { key: syncKey, ts: nowMs };
+          fetchAndSyncLogsAction({
+            contractAddress: dtInfinityAddress,
+            userAddress: addr,
+            fromBlock: 0,
+            toBlock: 0,
+            chainId: Number(targetChainId)
+          }).catch(() => {});
         }
       }
     } catch (err) {
@@ -1030,9 +1102,9 @@ export default function Dashboard() {
           const blockNumber = receipt.blockNumber || 0;
           const logIndex = log.index !== undefined ? log.index : i;
 
-          if (parsed.name === "DepositMade") {
+          if (parsed.name === "Deposited") {
             const depAmt = parseFloat(ethers.formatUnits(parsed.args.amount || 0n, 18));
-            const depTime = Number(parsed.args.timestamp || parsed.args.time || Math.floor(Date.now() / 1000));
+            const depTime = Number(parsed.args.time || parsed.args.timestamp || Math.floor(Date.now() / 1000));
             if (depAmt >= 0.01) {
               try {
                 await syncDepositsMutation({
@@ -1042,6 +1114,23 @@ export default function Dashboard() {
                     amount: depAmt,
                     time: depTime,
                     txHash: `0x_dep_${parsed.args.user.toLowerCase()}_${depTime}`,
+                    actualTxHash: txHash
+                  }]
+                });
+              } catch (_) { }
+            }
+          } else if (parsed.name === "Withdrawn") {
+            const withAmt = parseFloat(ethers.formatUnits(parsed.args.amount || 0n, 18));
+            const withTime = Number(parsed.args.time || Math.floor(Date.now() / 1000));
+            if (withAmt > 0) {
+              try {
+                await syncWithdrawalsMutation({
+                  contractAddress: dtInfinityAddress,
+                  user: parsed.args.user.toLowerCase(),
+                  withdrawals: [{
+                    amount: withAmt,
+                    time: withTime,
+                    txHash: `0x_with_${parsed.args.user.toLowerCase()}_${withTime}`,
                     actualTxHash: txHash
                   }]
                 });
@@ -1275,6 +1364,7 @@ export default function Dashboard() {
 
       const tx = await dtContract.updateRewards(walletAddress);
       const receipt = await tx.wait();
+      await parseAndSaveReceiptLogs(receipt, walletAddress);
 
       alert("ROI settled successfully!");
       await loadBlockchainData(walletAddress);
@@ -1410,6 +1500,7 @@ export default function Dashboard() {
       const result = await syncMissedTxAction({
         txHash: missedTxHash.trim(),
         dtInfinityAddress,
+        chainId: Number(targetChainId),
       });
 
       if (result.success) {
@@ -1489,9 +1580,31 @@ export default function Dashboard() {
   }, [activeBonuses]);
 
   const simulationResult = useMemo(() => {
-    const ledger = dbLedger || [];
+    const baseLedger = dbLedger || [];
+    const combinedRaw = [...baseLedger, ...(extraPagedEvents || []), ...(onChainWithdrawals || [])];
+    const seenLedgerKeys = new Set();
+    const ledger = [];
+    for (const item of combinedRaw) {
+      if (item.type === "deposit") continue;
+      const k = (item.logIndex !== undefined && item.logIndex !== null)
+        ? `${(item.txHash || "").toLowerCase()}|${item.logIndex}`
+        : `${item.type}|${item.timestamp}|${item.amount}|${(item.fromUser || "").toLowerCase()}`;
+      if (!seenLedgerKeys.has(k)) {
+        seenLedgerKeys.add(k);
+        ledger.push(item);
+      }
+    }
+
+    const dbDeps = baseLedger.filter(e => e.type === "deposit");
+    const realDeposits = (onChainDeposits && onChainDeposits.length > 0)
+      ? onChainDeposits.map(d => {
+          const matchedDb = dbDeps.find(dbD => Math.abs(dbD.timestamp - d.timestamp) < 15 && Math.abs(dbD.amount - d.amount) < 0.01);
+          return matchedDb ? { ...d, txHash: matchedDb.txHash || d.txHash } : d;
+        })
+      : dbDeps;
+
     const activeAddress = targetAddressForLedger || walletAddress;
-    if (!activeAddress && ledger.length === 0) {
+    if ((!activeAddress && ledger.length === 0) || !Number(userData.registrationTime || 0)) {
       return {
         success: true,
         ledger: [],
@@ -1500,8 +1613,6 @@ export default function Dashboard() {
         diagnostics: { generatedTotals: {}, blockchainTotals: {}, categoryDiffs: {}, milestoneViolations: [], capViolations: [], duplicateTxHashes: [], duplicateSimIds: [], chronologicalViolations: [] }
       };
     }
-
-    const realDeposits = ledger.filter(e => e.type === "deposit");
 
     return generateEventsList(
       targetAddressForLedger || walletAddress,
@@ -1523,7 +1634,7 @@ export default function Dashboard() {
       parseFloat(userData.dailyROIEarned || "0"),
       parseFloat(userData.roiBoosterEarned || "0")
     );
-  }, [dbLedger, targetAddressForLedger, walletAddress, userData, oneDay, perfOneDay, treeNodes, effectiveActiveBonuses]);
+  }, [dbLedger, extraPagedEvents, onChainDeposits, onChainWithdrawals, targetAddressForLedger, walletAddress, userData, oneDay, perfOneDay, treeNodes, effectiveActiveBonuses]);
 
   const unmergedTxs = useMemo(() => {
     const rawLedger = simulationResult?.ledger || [];
@@ -1582,20 +1693,36 @@ export default function Dashboard() {
     replayPerfDaily = Math.round(replayPerfDaily * 1e8) / 1e8;
     replayWithdrawals = Math.round(replayWithdrawals * 1e8) / 1e8;
 
-    // Requirement 1: Total ROI = Daily ROI + Booster ROI
-    const dashboardROIVal = replayDailyROI + replayBoosterROI;
+    // Authoritative On-Chain Income (smart contract is always the source of truth for Dashboard totals)
+    const ds = userData?.dashboardStats;
+    const onChainDailyROI = ds
+      ? (parseFloat(ds.dailyROIEarned || "0") + parseFloat(ds.pendingDailyROI || "0"))
+      : ((parseFloat(userData?.dailyROIEarned || "0")) + displayPendingDaily);
+    const onChainBoosterROI = ds
+      ? (parseFloat(ds.boosterROIEarned || "0") + parseFloat(ds.pendingBoosterROI || "0"))
+      : ((parseFloat(userData?.roiBoosterEarned || "0")) + displayPendingBooster);
+    const onChainLevelIncome = ds
+      ? parseFloat(ds.levelIncomeEarned || "0")
+      : (parseFloat(userData?.levelIncomeEarned || "0"));
+    const onChainLevelROI = ds
+      ? parseFloat(ds.levelROIEarned || "0")
+      : (parseFloat(userData?.levelROIEarned || "0"));
+    const onChainPerf = ds
+      ? parseFloat(ds.dashboardPerformanceBonus || "0")
+      : ((parseFloat(userData?.performanceBonusEarned || "0")) + displayPendingPerf);
 
-    // Cumulative withdrawable income accrued from streams (instant perf_instant transfers directly to wallet, not claimable balance)
+    const dashboardROIVal = Math.round((onChainDailyROI + onChainBoosterROI) * 1e8) / 1e8;
+    const totalEarnedVal = Math.round((onChainDailyROI + onChainBoosterROI + onChainLevelIncome + onChainLevelROI + onChainPerf) * 1e8) / 1e8;
+
     const cumulativeWithdrawable = replayDailyROI + replayBoosterROI + replayPerfDaily + replayLevelROI;
-
-    // Requirement 1 & 3: Claimable Balance - use exact on-chain claimable balance from smart contract
-    const onChainClaimableNum = (parseFloat(userData?.claimableBalance || "0")) + displayPendingDaily + displayPendingBooster + displayPendingPerf + displayPendingLevelROI;
+    const onChainClaimableNum = ds
+      ? parseFloat(ds.dashboardClaimableBalance || "0")
+      : ((parseFloat(userData?.claimableBalance || "0")) + displayPendingDaily + displayPendingBooster + displayPendingPerf + displayPendingLevelROI);
     const withdrawableVal = (userData && userData.claimableBalance !== undefined)
       ? Math.max(0, Math.round(onChainClaimableNum * 1e8) / 1e8)
       : Math.max(0, Math.round((cumulativeWithdrawable - replayWithdrawals) * 1e8) / 1e8);
 
-    // Requirement 4: Total Earned = Daily ROI + Booster ROI + Level Income + Level ROI + Performance Bonus
-    const totalEarnedVal = replayDailyROI + replayBoosterROI + replayLevelIncome + replayLevelROI + replayPerf;
+    const onChainPendingPerf = ds ? parseFloat(ds.pendingPerformanceBonus || "0") : displayPendingPerf;
 
     const boosterTier = simulationResult?.boosterTier || {
       tierName: "Standard",
@@ -1605,28 +1732,28 @@ export default function Dashboard() {
     };
 
     return {
-      dailyROI: replayDailyROI.toFixed(2),
-      boosterROI: replayBoosterROI.toFixed(2),
-      levelIncome: replayLevelIncome.toFixed(2),
-      levelROI: replayLevelROI.toFixed(2),
-      performance: replayPerf.toFixed(2),
-      pendingPerformance: "0.00",
+      dailyROI: onChainDailyROI.toFixed(2),
+      boosterROI: onChainBoosterROI.toFixed(2),
+      levelIncome: onChainLevelIncome.toFixed(2),
+      levelROI: onChainLevelROI.toFixed(2),
+      performance: onChainPerf.toFixed(2),
+      pendingPerformance: onChainPendingPerf.toFixed(2),
       totalROI: dashboardROIVal.toFixed(2),
       totalEarned: totalEarnedVal.toFixed(2),
       claimableBalance: withdrawableVal.toFixed(2),
       totalAvailable: withdrawableVal.toFixed(2),
       boosterTier: boosterTier,
       // Raw numeric values for withdraw function & validation
-      rawDailyROI: replayDailyROI,
-      rawBoosterROI: replayBoosterROI,
-      rawLevelIncome: replayLevelIncome,
-      rawLevelROI: replayLevelROI,
-      rawPerf: replayPerf,
+      rawDailyROI: onChainDailyROI,
+      rawBoosterROI: onChainBoosterROI,
+      rawLevelIncome: onChainLevelIncome,
+      rawLevelROI: onChainLevelROI,
+      rawPerf: onChainPerf,
       rawWithdrawals: replayWithdrawals,
       rawWithdrawable: withdrawableVal,
       rawTotalEarned: totalEarnedVal
     };
-  }, [simulationResult, userData?.claimableBalance, userData?.totalWithdrawn, displayPendingDaily, displayPendingBooster, displayPendingPerf, displayPendingLevelROI]);
+  }, [simulationResult, userData, displayPendingDaily, displayPendingBooster, displayPendingPerf, displayPendingLevelROI]);
 
   const lifetimeTeamVol = useMemo(() => {
     if (!treeNodes || !walletAddress) return parseFloat(userData.totalTeamVolume || "0");
@@ -1658,9 +1785,13 @@ export default function Dashboard() {
   const totalAvailableBalance = statsToDisplay.totalAvailable;
   const totalEarnedAcrossStreams = statsToDisplay.totalEarned;
   const currentRoiEarned = statsToDisplay.rawTotalEarned;
-  const roiCapPercent = maxRoiCap > 0 ? Math.min((currentRoiEarned / maxRoiCap) * 100, 100) : 0;
+  const roiCapPercent = userData?.dashboardStats
+    ? Math.min(parseFloat(userData.dashboardStats.roiPercentUsed || "0"), 100)
+    : (maxRoiCap > 0 ? Math.min((currentRoiEarned / maxRoiCap) * 100, 100) : 0);
   const currentNetworkEarned = statsToDisplay.rawTotalEarned;
-  const networkCapPercent = maxNetworkCap > 0 ? Math.min((currentNetworkEarned / maxNetworkCap) * 100, 100) : 0;
+  const networkCapPercent = userData?.dashboardStats
+    ? Math.min(parseFloat(userData.dashboardStats.networkPercentUsed || "0"), 100)
+    : (maxNetworkCap > 0 ? Math.min((currentNetworkEarned / maxNetworkCap) * 100, 100) : 0);
 
   const filteredTxs = useMemo(() => {
     return txs.filter(tx => {
